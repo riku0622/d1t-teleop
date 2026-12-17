@@ -30,14 +30,22 @@ class Frame:
 
 
 class CameraClient:
+    """Reconnects by itself when the stream stalls or drops (2026-12-16: a stall of > 3 s used to end the thread for good)."""
+
     def __init__(self, host: str, port: int = 5405, timeout: float = 3.0):
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._host, self._port, self._timeout = host, port, timeout
+        self._sock = self._connect()  # the first connection must work (raises if the sender is not running)
         self._lock = threading.Lock()
         self._frame: Optional[Frame] = None
         self.error: Optional[str] = None
         self.count = 0
+        self.reconnects = 0
         threading.Thread(target=self._run, daemon=True).start()
+
+    def _connect(self) -> socket.socket:
+        sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return sock
 
     def latest(self) -> Optional[Frame]:
         with self._lock:
@@ -57,8 +65,8 @@ class CameraClient:
         return bytes(buf)
 
     def _run(self) -> None:
-        try:
-            while True:
+        while True:
+            try:
                 magic, seq, t_cam, unit, fx, fy, cx, cy, dfx, dfy, dcx, dcy, w, h, jl, pl = HEADER.unpack(self._read(HEADER.size))
                 if magic != b"RSF3":
                     raise ConnectionError("bad frame header")
@@ -67,5 +75,18 @@ class CameraClient:
                 with self._lock:
                     self._frame = f
                 self.count += 1
-        except Exception as e:  # noqa: BLE001  (reported through .error; the recorder checks age())
-            self.error = repr(e)
+                self.error = None
+            except Exception as e:  # noqa: BLE001  (reported through .error; the recorder checks age())
+                self.error = repr(e)
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                while True:  # reconnect until the sender answers again
+                    time.sleep(1.0)
+                    try:
+                        self._sock = self._connect()
+                        self.reconnects += 1
+                        break
+                    except OSError as e2:
+                        self.error = repr(e2)
