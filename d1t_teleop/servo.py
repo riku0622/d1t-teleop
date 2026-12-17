@@ -29,11 +29,12 @@ class Opts:
     tol_x: float = 0.015
     tol_dist_m: float = 0.004
     tol_base_deg: float = 1.5
+    tilt_slack: float = 1.5      # done also when x / distance / angle are within tolerance and |tilt error| <= tilt_slack * tol_tilt (the tilt is noise-limited)
     tol_tilt_deg: float = 1.2     # was 0.8: the tilt measurement scatters by about 1 deg, so 0.8 kept the loop oscillating (12/17)
     probe_deg: float = 2.0
     speed_deg: float = 40.0
     settle_s: float = 0.2
-    n_frames: int = 3
+    n_frames: int = 5     # was 3: the tilt measurement scatters by about 1 deg, the median of 5 frames scatters less (12/17)
     max_iter: int = 16
     max_step_deg: float = 4.0
     max_total_deg: float = 45.0     # was 30: at the near position J4 has to move about -32 deg from where the policy stops (12/17)
@@ -147,9 +148,11 @@ class Aligner:
             return res
         for it in range(o.max_iter):
             e = self.target - f
-            done = bool(np.all(np.abs(e) <= self.tol))
+            within = np.abs(e) <= self.tol
+            relaxed = bool(np.all(within[:3]) and abs(e[3]) <= o.tilt_slack * self.tol[3])
+            done = bool(np.all(within)) or relaxed
             self.log(f"[fine {it}] t={time.time() - t_begin:4.1f}s " + "  ".join(f"{n}={f[i]:.3f}({e[i]:+.3f})" for i, n in enumerate(NAMES))
-                     + ("  -> within tolerance" if done else ""))
+                     + ("  -> within tolerance" if done and not relaxed else "  -> good enough (tilt slightly off)" if done else ""))
             res.update(n_iter=it, f=f.tolist(), q=q.tolist())
             if done:
                 res["ok"] = True
@@ -185,3 +188,17 @@ class Aligner:
             res["reason"] = "max_iter"
         res.update(elapsed_s=round(time.time() - t_begin, 2), f=f.tolist(), q=q.tolist(), J=J.tolist())
         return res
+
+
+def pick_matrix(jac_file: str, q_deg: np.ndarray):
+    """The saved response matrix (fine_servo_jac*.json next to jac_file) measured closest to the pose q_deg. Returns (path, J, distance in deg) or None."""
+    jf, best = Path(jac_file).expanduser(), None
+    for cand in sorted(jf.parent.glob(jf.stem + "*.json")):
+        try:
+            cj = json.loads(cand.read_text())
+            dd = float(np.abs(np.array(cj["pose"])[:6] - q_deg[:6]).max()) if "pose" in cj else 1e9
+        except Exception:  # noqa: BLE001
+            continue
+        if best is None or dd < best[2]:
+            best = (cand, np.array(cj["J"]), dd)
+    return best
