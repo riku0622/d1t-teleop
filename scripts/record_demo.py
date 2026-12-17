@@ -16,6 +16,15 @@ Keys (type, then Enter):
     x       stop the episode and discard it
     Ctrl-C  quit (an episode in progress is discarded)
 
+Two-stage mode (--view-pose "91,7,65,3,-16,8"; 2026-12-15):
+    stage 1  Enter -> the D1 goes from the stowed pose to the shared "viewing pose" along the same scripted joint path
+             every time (the recorded action is the scripted command), then waits for the leader to match it
+    stage 2  the leader takes over (teleop) and you close in on the bead; stops by itself when the leader stays still
+    after saving/discarding the D1 goes back to the stowed pose by itself (not recorded), then waits for the next Enter.
+    The D1 waits at the viewing pose until the leader is within --view-tol-deg of it on every joint (the wait is not
+    recorded; the diff is printed every second). Start with the D1 stowed.
+    npz gets `stage` [N]: 0 = scripted/hold, 1 = leader.
+
 Output: <out>/<task>/ep_NNNN/data.npz and meta.json
     t            [N]    unix time of the D1 feedback the row belongs to
     leader       [N,7]  leader pose: J0..J5 [rad], gripper 0..1 (after --gripper-deg override) = action
@@ -42,6 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import cv2
 import numpy as np
 import tyro
 from gello.agents.gello_agent import GelloAgent
@@ -85,6 +95,35 @@ class Args:
     still (every joint within 1.5 deg) for this long. For when both hands are on the leader at the end pose.
     0 = off (stop with Enter only)."""
 
+    view_pose: Optional[str] = None
+    """Two-stage mode: the shared viewing pose J0..J5 [deg], comma separated (e.g. "91,7,65,3,-16,8")."""
+
+    script_speed_deg: float = 40.0
+    """Peak joint speed of the scripted stage 1 / return to stow [deg/s]."""
+
+    takeover: str = "relative"
+    """Two-stage hand-over. "relative": while the D1 waits at the viewing pose, press Enter with the leader held still; from
+    then on the D1 command is leader + (viewing pose - leader at that moment), so the leader never has to be matched.
+    "absolute": the leader must be within --view-tol-deg of the viewing pose (it then takes over by itself)."""
+
+    view_tol_deg: float = 10.0
+    """Two-stage mode: the leader must be within this of the viewing pose on every joint for it to take over."""
+
+    target_pose: Optional[str] = None
+    """The reference end pose J0..J5 [deg], comma separated (e.g. "89,65,46,2,-69,12" = standard-position ep_0003 of unfold_v3).
+    With it: scripts/cam_view.py shows the difference to it live, and an episode whose end pose is farther than --pose-tol-deg
+    on any joint, or whose centre distance is off --target-dist-m by more than --dist-tol-m, is discarded when it is saved
+    (2026-12-15: end poses that differ between demos along the redundant joints J1/J2/J4 averaged out into an imprecise policy)."""
+
+    pose_tol_deg: float = 4.0
+
+    keep_ng: bool = True
+    """An episode that fails the --target-pose check is saved under <out>/<task>_ng/ instead of being thrown away
+    (2026-12-15: 20 episodes were discarded and lost). Train only on <task>/ unless you decide otherwise."""
+
+    target_dist_m: float = 0.15
+    dist_tol_m: float = 0.015
+
     sync_speed_deg: float = 20.0
     max_episode_s: float = 120.0
 
@@ -95,6 +134,17 @@ def key_pressed() -> Optional[str]:
         line = sys.stdin.readline()
         return line.strip().lower() if line else None  # '' = stdin closed
     return None
+
+
+def make_traj(a: np.ndarray, b: np.ndarray, speed_deg: float, hz: float, grip: Optional[float]) -> np.ndarray:
+    """Smoothstep joint-space path a -> b (7-vectors, rad), peak speed speed_deg. The path depends only on a and b."""
+    d = float(np.abs(np.rad2deg(b[:6] - a[:6])).max())
+    n = max(2, int(d / speed_deg * hz * 1.5) + 1)
+    u = np.linspace(0.0, 1.0, n)
+    u = u * u * (3 - 2 * u)
+    out = a[None, :] + (b - a)[None, :] * u[:, None]
+    out[:, 6] = a[6] if grip is None else grip
+    return out
 
 
 def main(args: Args) -> None:
@@ -155,23 +205,47 @@ def main(args: Args) -> None:
     steps = max(1, int(max(np.rad2deg(delta), grip_deg) / args.sync_speed_deg * cfg.feedback_hz))
     print(f"syncing: max diff {np.rad2deg(delta):.1f} deg (gripper {grip_deg:.0f} deg) over {steps / cfg.feedback_hz:.1f} s" + ("" if args.live else "  [dry run: nothing is sent]"))
     robot.reset_command_history()
-    for q in np.linspace(follower, leader, steps):
-        if robot.wait_for_state() and time.perf_counter() - last_fb[0] <= args.max_send_lag_ms / 1000.0:
-            robot.command_joint_state(q)  # like the main loop: only right after a feedback
+    view = view_full = stow = None
+    mode, traj, ti, follow_start = "follow", None, 0, 0
+    offset = np.zeros(7)  # relative takeover: D1 command = leader + offset
+    POSITIONS = {"s": "standard", "f": "far", "n": "near", "m": "mid"}
+    position = None  # label of the part position for the next episode (two-stage mode; reset after each episode)
+    if args.view_pose:
+        view = np.deg2rad(np.array([float(x) for x in args.view_pose.split(",")]))
+        if view.shape != (6,):
+            raise ValueError("--view-pose needs 6 comma separated angles")
+        stow = robot.get_joint_state().copy()
+        if np.rad2deg(stow[1]) > -60:
+            raise RuntimeError(f"Two-stage mode: start with the D1 stowed (J1 is {np.rad2deg(stow[1]):.0f} deg, expected about -87)")
+        view_full = np.append(view, stow[6] if grip is None else grip)
+        mode = "idle"
+        print("two-stage mode: stow", np.round(np.rad2deg(stow[:6]), 1), "-> view", np.round(np.rad2deg(view), 1),
+              "; hold the leader at the viewing pose, then Enter")
+    else:
+        for q in np.linspace(follower, leader, steps):
+            if robot.wait_for_state() and time.perf_counter() - last_fb[0] <= args.max_send_lag_ms / 1000.0:
+                robot.command_joint_state(q)  # like the main loop: only right after a feedback
 
     print(f"teleop running. {n_done} episode(s) already in {out}")
     print("Enter = start / stop+save, x = discard, Ctrl-C = quit")
     rows, ep_t0 = None, 0.0
     frames, cam_warned = {}, 0.0  # frames: seq -> Frame, for the episode in progress
-    stall_warned, n_stall, n_late = 0.0, 0, 0
+    stall_warned, n_stall, n_late, hold_warned = 0.0, 0, 0, 0.0
     # every cycle, recording or not, for diagnosing feedback stalls (2026-12-08)
     log = open(out / f"_loop_{time.strftime('%m%d_%H%M%S')}.csv", "w")
     log.write("t,fresh,fb_age_ms,leader_read_ms,sent,recording,leader_step_deg,state_step_deg,cam_age_ms\n")
     prev_q, prev_state, prev_seq = None, None, -1
+    target = None if args.target_pose is None else np.array([float(x) for x in args.target_pose.split(",")])
+    step_i = 0
+    meta_written = False
     try:
         while True:
+            if view is not None and rows is None and mode in ("fwd", "hold", "follow"):
+                traj = make_traj(robot.get_joint_state().copy(), stow, args.script_speed_deg, cfg.feedback_hz, grip)
+                ti, mode, position = 0, "back", None
+                print("  returning to stow ...")
             t_r = time.perf_counter()
-            q = read_leader()
+            q = lq = read_leader()
             read_ms = (time.perf_counter() - t_r) * 1000
             fresh = robot.wait_for_state()
             age = robot.state_age()
@@ -199,55 +273,146 @@ def main(args: Args) -> None:
             # Send only right after a feedback. marm_controller_node's serial bus is idle for ~22 ms after it publishes;
             # a command that leaves later than that can land in its next read (-> the stall above). This happens when the
             # feedback came in while we were still reading the leader. 2026-12-08: measured 0.4 ms median but up to 33 ms.
-            sent = will_send
+            if view is not None:
+                if mode in ("fwd", "back"):
+                    q = traj[min(ti, len(traj) - 1)].copy()
+                    ti += 1
+                elif mode == "hold":
+                    q = view_full.copy()
+                    if now - hold_warned > 1.0:
+                        hold_warned = now
+                        if args.takeover == "relative":
+                            print("  D1 is at the viewing pose. Hold the leader still and press Enter to take over")
+                        else:
+                            print("  waiting: move the leader to the viewing pose; leader-view [deg]:", np.round(np.rad2deg(lq[:6] - view), 0).tolist())
+                elif mode == "idle":
+                    q = None
+                elif mode == "follow":
+                    q = lq + offset
+                    q[6] = lq[6]
+            sent = will_send and q is not None
             if sent:
                 robot.command_joint_state(q)
-            else:
+            elif q is not None:
                 n_late += 1  # the D1 keeps its last target for this cycle
             f = cam.latest() if cam is not None else None
             if f is not None and f.seq != prev_seq and f.seq % 3 == 0:
                 # newest frame for scripts/cam_view.py (a separate process, so drawing never delays this loop)
                 prev_seq = f.seq
+                if not meta_written:  # depth intrinsics for cam_view's plate-angle readout
+                    with open("/dev/shm/d1_cam_meta.json", "w") as fh:
+                        json.dump({"depth_unit": f.depth_unit, "depth_intrinsics": list(map(float, f.depth_intrinsics))}, fh)
+                    meta_written = True
                 for name, data in (("d1_cam.jpg", f.jpeg), ("d1_cam_depth.png", f.png)):
                     with open(f"/dev/shm/{name}.tmp", "wb") as fh:
                         fh.write(data)
                     os.replace(f"/dev/shm/{name}.tmp", f"/dev/shm/{name}")
+            if target is not None and step_i % 3 == 0:
+                with open("/dev/shm/d1_guide.json.tmp", "w") as fh:
+                    json.dump({"t": now, "state": [round(float(v), 1) for v in state[:6]], "target": target.tolist(), "tol": args.pose_tol_deg}, fh)
+                os.replace("/dev/shm/d1_guide.json.tmp", "/dev/shm/d1_guide.json")
+            step_i += 1
             if cam is not None and now - f.t_rx > 0.2 and now - cam_warned > 2.0:
                 cam_warned = now
                 print(f"[warn] camera frame is {now - f.t_rx:.2f} s old ({cam.error or 'stream stalled'})")
-            if rows is not None:
+            if rows is not None and mode != "hold":  # frames while waiting for the leader to match are not recorded
                 cmd = robot._last_cmd if robot._last_cmd is not None else np.full(7, np.nan)
-                rows.append((now - age, q.copy(), state, cmd.copy(), age, -1 if f is None else f.seq, np.nan if f is None else now - f.t_rx, sent))
+                rows.append((now - age, q.copy(), state, cmd.copy(), age, -1 if f is None else f.seq, np.nan if f is None else now - f.t_rx, sent, 1 if mode == "follow" else 0))
                 if f is not None:
                     frames[f.seq] = f
                 if now - ep_t0 > args.max_episode_s:
                     print(f"[warn] episode longer than {args.max_episode_s:.0f} s: discarded")
                     rows = None
+            if view is not None:
+                if mode == "fwd" and ti >= len(traj):
+                    mode = "hold"
+                elif mode == "back" and ti >= len(traj):
+                    mode = "idle"
+                    print("  stowed. move the part, type its position (s/f/n/m) + Enter, then Enter to start")
+                elif mode == "hold" and args.takeover == "absolute" and np.rad2deg(np.abs(lq[:6] - view)).max() <= args.view_tol_deg:
+                    mode, follow_start = "follow", (len(rows) if rows is not None else 0)
+                    print("  leader takes over")
             k = key_pressed()
-            if k is None and rows is not None and args.auto_stop_s > 0:
+            if k is None and rows is not None and args.auto_stop_s > 0 and (view is None or mode == "follow"):
                 m = int(args.auto_stop_s * cfg.feedback_hz)
-                if len(rows) > m:
-                    lead = np.rad2deg(np.array([r[1][:6] for r in rows[-m:]]))
-                    moved = np.abs(np.rad2deg(rows[-1][1][:6] - rows[0][1][:6])).max() >= 20.0
+                seg = rows[follow_start:] if view is not None else rows
+                if len(seg) > m:
+                    lead = np.rad2deg(np.array([r[1][:6] for r in seg[-m:]]))
+                    moved = np.abs(np.rad2deg(seg[-1][1][:6] - seg[0][1][:6])).max() >= 20.0
                     if moved and (lead.max(0) - lead.min(0)).max() <= 1.5:
                         print("\a  leader still: stopping by itself")
                         k = ""
             if k is None:
                 continue
-            if rows is None and k == "":
+            if k in POSITIONS and view is not None and rows is None and mode == "idle":
+                position = POSITIONS[k]
+                print(f"  part position for the next episode: {position}  (Enter to start)")
+            elif k == "p":
+                # print the D1's current pose (for choosing the shared "viewing pose" of the two-stage demos)
+                print("  pose [deg] J0..J6:", np.round(state, 1).tolist())
+            elif rows is None and k == "" and view is not None and mode != "idle":
+                print("  busy (returning to stow); wait")
+            elif rows is None and k == "" and view is not None and position is None:
+                print("  set the part position first: s = standard, f = far (+5 cm), n = near (-5 cm), m = in between, then Enter")
+            elif rows is None and k == "":
+                if view is not None:
+                    traj = make_traj(robot.get_joint_state().copy(), view_full, args.script_speed_deg, cfg.feedback_hz, grip)
+                    ti, mode = 0, "fwd"
                 rows, ep_t0 = [], now
                 frames = {}
                 print(f"  ● recording ep_{n_done + 1:04d} ... (Enter = stop+save, x = discard)")
             elif rows is not None and k == "x":
                 rows = None
                 print("  discarded")
+            elif rows is not None and k == "" and view is not None and mode == "hold" and args.takeover == "relative":
+                offset = np.zeros(7)
+                offset[:6] = view - lq[:6]
+                mode, follow_start = "follow", len(rows)
+                print("  leader takes over (relative); offset [deg]:", np.round(np.rad2deg(offset[:6]), 0).tolist())
+            elif rows is not None and k == "" and view is not None and mode != "follow":
+                print("  not saved: the leader has not taken over yet (match the leader to the viewing pose, or x = discard)")
             elif rows is not None and k == "":
                 if len(rows) < 15:
                     print("  too short (< 0.5 s): discarded")
                     rows = None
                     continue
-                n_done += 1
-                d = out / f"ep_{n_done:04d}"
+                if cam is not None and np.nanmax([r[6] for r in rows]) > 0.5:
+                    print(f"  camera stalled during the episode (frame up to {np.nanmax([r[6] for r in rows]):.1f} s old): discarded")
+                    rows = None
+                    continue
+                if target is not None:
+                    end = np.median(np.array([r[2][:6] for r in rows[-15:]]), axis=0)
+                    diff = end - target
+                    problems = [f"J{i} {diff[i]:+.1f}" for i in range(6) if abs(diff[i]) > args.pose_tol_deg]
+                    ff = frames[max(frames)] if frames else None
+                    dist = None
+                    if ff is not None:
+                        dm = cv2.imdecode(np.frombuffer(ff.png, np.uint8), cv2.IMREAD_UNCHANGED)
+                        hh, ww = dm.shape
+                        cc = dm[hh // 2 - 12:hh // 2 + 12, ww // 2 - 12:ww // 2 + 12]
+                        vv = cc[cc > 0]
+                        dist = float(np.median(vv)) * ff.depth_unit if len(vv) > 50 else None
+                    if dist is None or abs(dist - args.target_dist_m) > args.dist_tol_m:
+                        problems.append("distance " + ("--" if dist is None else f"{dist:.3f} m"))
+                    with open(out / "_qc_log.csv", "a") as qf:  # every attempt, OK or NG (so tolerances can be tuned from real data)
+                        qf.write(f"{time.strftime('%m%d_%H%M%S')},{'NG' if problems else 'OK'},"
+                                 + ",".join(f"{v:.1f}" for v in end) + "," + ",".join(f"{v:.1f}" for v in diff) + ","
+                                 + ("" if dist is None else f"{dist:.3f}") + f",{len(rows)}\n")
+                    if problems and not args.keep_ng:
+                        print("  NG, discarded:", ", ".join(problems), f"(limits: {args.pose_tol_deg:.0f} deg, {args.target_dist_m}±{args.dist_tol_m} m)")
+                        rows = None
+                        continue
+                    if problems:
+                        print("  NG (kept in the _ng folder, not for training as is):", ", ".join(problems), f"(limits: {args.pose_tol_deg:.0f} deg, {args.target_dist_m}±{args.dist_tol_m} m)")
+                    else:
+                        print(f"  OK: end pose within {args.pose_tol_deg:.0f} deg of the reference, distance {dist:.3f} m")
+                if target is not None and problems:
+                    ng_root = out.parent / (args.task + "_ng")
+                    ng_root.mkdir(exist_ok=True)
+                    d = ng_root / f"ep_{len(list(ng_root.glob('ep_*'))) + 1:04d}"
+                else:
+                    n_done += 1
+                    d = out / f"ep_{n_done:04d}"
                 d.mkdir()
                 t = np.array([r[0] for r in rows])
                 seqs = sorted(frames)
@@ -255,7 +420,7 @@ def main(args: Args) -> None:
                 np.savez_compressed(
                     d / "data.npz", t=t, leader=np.array([r[1] for r in rows]), state_deg=np.array([r[2] for r in rows]),
                     cmd=np.array([r[3] for r in rows]), state_age=np.array([r[4] for r in rows]),
-                    cam_idx=np.array([idx.get(r[5], -1) for r in rows]), cam_age=np.array([r[6] for r in rows]),
+                    cam_idx=np.array([idx.get(r[5], -1) for r in rows]), cam_age=np.array([r[6] for r in rows]), stage=np.array([r[8] for r in rows]),
                     cam_t=np.array([frames[s_].t_rx for s_ in seqs]), sent=np.array([r[7] for r in rows]))
                 if seqs:
                     (d / "color").mkdir()
@@ -264,7 +429,7 @@ def main(args: Args) -> None:
                         (d / "color" / f"{i:06d}.jpg").write_bytes(frames[s_].jpeg)
                         (d / "depth" / f"{i:06d}.png").write_bytes(frames[s_].png)
                 dt = np.diff(t)
-                meta = {"task": args.task, "live": args.live, "gripper_deg": args.gripper_deg, "frames": len(rows),
+                meta = {"task": args.task, "live": args.live, "gripper_deg": args.gripper_deg, "view_pose_deg": args.view_pose, "takeover": args.takeover if args.view_pose else None, "position": position, "stage1_frames": int(sum(r[8] == 0 for r in rows)), "frames": len(rows),
                         "duration_s": round(float(t[-1] - t[0]), 2), "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ep_t0)),
                         "dt_median_ms": round(float(np.median(dt)) * 1000, 1), "dt_max_ms": round(float(dt.max()) * 1000, 1),
                         "stalls_over_100ms": int((dt > 0.1).sum()), "commands_skipped_late": int(sum(not r[7] for r in rows))}
