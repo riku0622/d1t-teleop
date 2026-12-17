@@ -8,6 +8,9 @@
 
     uv run python scripts/run_two_stage.py --nic enp2s0 --camera-host 192.168.123.18 --name two_near --live
 
+With --shoot (take the picture at the aligned pose) and --stow (go back to the stow pose at the end) it is the whole arm part of the inspection:
+unfold -> measure -> align -> shoot -> stow. Exit code: 0 done, 1 could not start the alignment (nothing aligned; stowed if --stow), 2 stopped
+by the operator / too close (the arm HOLDS, never stows by itself), 3 alignment not within tolerance (no picture; stowed if --stow).
 Start from the STOWED pose. Without --live it only measures (the arm does not move; the viewing-pose step is skipped).
 Enter or Ctrl-C stops (the D1 holds its last target). Refuses to move to a predicted pose when the measured distance is outside the range of the
 fitted data (+- --margin-m), and stops when the image centre gets closer than --stop-dist-m.
@@ -51,6 +54,12 @@ class Args:
     stop_dist_m: float = 0.08
     """Stop moving when the image centre gets closer than this."""
     video: bool = True
+    shoot: bool = False
+    """Take the picture (colour + depth, saved as shot.jpg / shot_depth.png in the run folder) once the alignment is within tolerance."""
+    photo_dir: str = ""
+    """Also copy the picture here as <name>_<time>.jpg / .png (for the inspection run)."""
+    stow: bool = False
+    """At the end go back (aligned pose -> viewing pose -> stow pose)."""
     o: Opts = field(default_factory=Opts)
 
 
@@ -61,7 +70,7 @@ def key_hit() -> bool:
     return False
 
 
-def main(args: Args) -> None:
+def main(args: Args) -> int:
     base = Path(args.out).expanduser() / args.name
     base.mkdir(parents=True, exist_ok=True)
     out = base / f"run_{len(list(base.glob('run_*'))) + 1:03d}"
@@ -93,7 +102,7 @@ def main(args: Args) -> None:
     robot.reset_command_history()
     robot._last_cmd = np.append(np.deg2rad(state[:6]), grip)
 
-    vframes, too_close = [], [False]
+    vframes, too_close, ignore_close = [], [False], [False]
     t_start = time.time()
 
     def on_frame(f) -> None:
@@ -107,28 +116,40 @@ def main(args: Args) -> None:
         h, w = d.shape
         cc = d[h // 2 - 12:h // 2 + 12, w // 2 - 12:w // 2 + 12]
         vv = cc[cc > 0]
-        if len(vv) > 50 and float(np.median(vv)) * f.depth_unit < args.stop_dist_m:
+        if not ignore_close[0] and len(vv) > 50 and float(np.median(vv)) * f.depth_unit < args.stop_dist_m:
             too_close[0] = True
 
     al = Aligner(robot, cam, cfg, last_fb, grip, args.o, make_traj, lambda: key_hit() or too_close[0], on_frame=on_frame)
     res = {"name": args.name, "live": args.live, "ended": "", "timing_s": {}}
 
-    def finish(why: str) -> None:
-        res["ended"] = why
+    def stow_arm() -> bool:
+        """aligned pose -> viewing pose -> stow pose (the stage-1 path is the known safe one). Closeness no longer stops the move: it is a retreat."""
+        ignore_close[0] = True
+        print("stowing: -> the viewing pose -> the stow pose")
+        ok = al.go(view) and al.go(np.array(args.stow_pose, dtype=float))
+        res["stowed"] = bool(ok)
+        return ok
+
+    def finish(why: str, code: int = 0) -> int:
+        """code: 0 done / 1 could not align / 2 operator stop or too close (hold, no stow) / 3 not within tolerance"""
+        res["ended"], res["exit_code"] = why, code
+        if args.stow and args.live and code in (0, 1, 3):
+            stow_arm()
         res["timing_s"]["total"] = round(time.time() - t_start, 2)
-        print("\nended:", why)
+        print("\nended:", why, f"(exit code {code})")
         if args.video and vframes:
             print(f"encoding video ({len(vframes)} frames) ...")
             write_video(str(out / "video.mp4"), vframes, fps=30.0, title=f"{args.name} {out.name}")
         (out / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
         print("saved to", out)
+        return code
 
     view = np.array(args.view_pose, dtype=float)
     # ---- stage 1: scripted path to the viewing pose
     if args.live:
         print("stage 1: to the viewing pose (Enter stops)")
         if not al.go(view):
-            return finish("stopped in stage 1" + (" (too close)" if too_close[0] else ""))
+            return finish("stopped in stage 1" + (" (too close)" if too_close[0] else ""), 2)
     res["timing_s"]["stage1"] = round(time.time() - t_start, 2)
     # ---- measure there
     for _ in range(25):          # settle 0.5 s while the frames are handed to the video
@@ -146,13 +167,13 @@ def main(args: Args) -> None:
                 vals.append((cd, cx))
         time.sleep(0.005)
     if len(vals) < 5:
-        return finish(f"the crease distance could not be measured at the viewing pose ({len(vals)} of 8 frames)")
+        return finish(f"the crease distance could not be measured at the viewing pose ({len(vals)} of 8 frames)", 1)
     c = float(np.median([v[0] for v in vals]))
     res.update(view_corner_m=round(c, 4), view_bead_x=round(float(np.median([v[1] for v in vals])), 3), view_corner_spread_m=round(float(np.std([v[0] for v in vals])), 4))
     res["timing_s"]["measure"] = round(time.time() - t_start, 2)
     print(f"measured at the viewing pose: crease distance {c:.3f} m (spread {res['view_corner_spread_m'] * 1000:.1f} mm), bead x {res['view_bead_x']}")
     if not (c_lo - args.margin_m <= c <= c_hi + args.margin_m):
-        return finish(f"crease distance {c:.3f} m is outside the fitted range {c_lo:.3f}-{c_hi:.3f} m (+-{args.margin_m}): not moving")
+        return finish(f"crease distance {c:.3f} m is outside the fitted range {c_lo:.3f}-{c_hi:.3f} m (+-{args.margin_m}): not moving", 1)
     # ---- stage 2: predicted pose
     q = view.copy()
     for jn, k in zip(pred["outputs"], range(5)):
@@ -160,14 +181,14 @@ def main(args: Args) -> None:
     res["predicted_pose_deg"] = [round(float(v), 1) for v in q]
     print("predicted pose:", np.round(q, 1))
     if not args.live:
-        return finish("dry run: measured and predicted, nothing moved")
+        return finish("dry run: measured and predicted, nothing moved", 0)
     if not al.go(q):
-        return finish("stopped while moving to the predicted pose" + (" (too close)" if too_close[0] else ""))
+        return finish("stopped while moving to the predicted pose" + (" (too close)" if too_close[0] else ""), 2)
     res["timing_s"]["stage2"] = round(time.time() - t_start, 2)
     # ---- fine alignment
     pm = pick_matrix(args.o.jac_file, robot.get_state_deg())
     if pm is None:
-        return finish("no response matrix saved (run scripts/fine_servo.py --calibrate --live once)")
+        return finish("no response matrix saved (run scripts/fine_servo.py --calibrate --live once)", 1)
     print(f"[servo] response matrix: {pm[0].name} (measured {pm[2]:.0f} deg from here at most)")
     try:
         sres = al.run(pm[1])
@@ -177,8 +198,32 @@ def main(args: Args) -> None:
     res["servo"] = sres
     res["final_state_deg"] = [round(float(v), 1) for v in robot.get_state_deg()[:6]]
     print(f"[servo] {'OK' if sres.get('ok') else 'NOT within tolerance (' + str(sres.get('reason')) + ')'}: {sres.get('n_iter')} iterations, {sres.get('elapsed_s')} s")
-    finish("two-stage done" + (" + servo ok" if sres.get("ok") else " + servo not ok"))
+    if sres.get("reason") in ("stopped",) or too_close[0]:
+        return finish("stopped during the alignment" + (" (too close)" if too_close[0] else ""), 2)
+    if not sres.get("ok"):
+        return finish("alignment not within tolerance: no picture", 3)
+    if args.shoot:
+        t_end = time.time() + 0.5                    # settle, then the picture
+        while time.time() < t_end:
+            al._tick(0)
+            time.sleep(0.02)
+        f = cam.latest()
+        (out / "shot.jpg").write_bytes(f.jpeg)
+        (out / "shot_depth.png").write_bytes(f.png)
+        res["shot"] = {"file": str(out / "shot.jpg"), "depth_unit": f.depth_unit, "pose_deg": res["final_state_deg"], "features": sres.get("f")}
+        if args.photo_dir:
+            pd = Path(args.photo_dir).expanduser()
+            pd.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            (pd / f"{args.name}_{stamp}.jpg").write_bytes(f.jpeg)
+            (pd / f"{args.name}_{stamp}_depth.png").write_bytes(f.png)
+        print("picture taken:", out / "shot.jpg")
+    return finish("two-stage done + servo ok" + (" + picture" if args.shoot else ""), 0)
 
 
 if __name__ == "__main__":
-    main(tyro.cli(Args))
+    try:
+        sys.exit(main(tyro.cli(Args)))
+    except KeyboardInterrupt:
+        print("\ninterrupted: the D1 holds its last target (no stow)")
+        sys.exit(2)
